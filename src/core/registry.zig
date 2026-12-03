@@ -1,11 +1,13 @@
 const registry = @This();
 const std = @import("std");
 const utils = @import("utils");
+const core = @import("core.zig");
 const registries = @import("registries");
 
 const Allocator = std.mem.Allocator;
 const Identifier = utils.Identifier;
 const ArenaState = std.heap.ArenaAllocator.State;
+const IdMap = core.IdMap;
 const assert = std.debug.assert;
 
 const logger = std.log.scoped(.@"bare_blocks/registry");
@@ -15,14 +17,44 @@ pub const max_registry_id = std.math.maxInt(i32);
 pub const RegistryType = registries.RegistryType;
 pub const BuiltinRegistry = registries.BuiltinRegistry;
 
-pub const RegistryEntryId = enum(u32) { _ };
+pub const RegistryEntryId = enum(u32) {
+    invalid = std.math.maxInt(u32),
+    _,
+
+    pub inline fn validate(self: RegistryEntryId) RegistryEntryId {
+        assert(self != .invalid);
+        return self;
+    }
+};
 
 pub const TypeErasedRegistry = struct {
     const IdInt = @typeInfo(RegistryEntryId).@"enum".tag_type;
     const max_id = std.math.maxInt(IdInt);
 
+    const idmap_vtable = IdMap.VTable{
+        .getId = getIdImpl,
+        .byId = byIdImpl,
+        .size = sizeImpl,
+    };
+
+    fn getIdImpl(ud: *anyopaque, data: IdMap.Data) IdMap.ID {
+        const reg: *const TypeErasedRegistry = @ptrCast(@alignCast(ud));
+        const id = reg.getEntryId(data.ptr);
+        return @fromBackingInt(@backingInt(id));
+    }
+
+    fn byIdImpl(ud: *anyopaque, id: IdMap.ID) IdMap.Data {
+        const reg: *const TypeErasedRegistry = @ptrCast(@alignCast(ud));
+        return .{ .ptr = reg.getEntry(.validate(@fromBackingInt(@backingInt(id)))) };
+    }
+
+    fn sizeImpl(ud: *anyopaque) usize {
+        const reg: *const TypeErasedRegistry = @ptrCast(@alignCast(ud));
+        return reg.count();
+    }
+
     fn resizeIfNeeded(self: *TypeErasedRegistry, gpa: Allocator, new_len: usize) Allocator.Error!void {
-        if (new_len > std.math.maxInt(u32)) return error.OutOfMemory;
+        if (new_len > (std.math.maxInt(u32) - 1)) return error.OutOfMemory;
 
         if (new_len > self.nid_mask.capacity()) {
             try self.nid_mask.resize(gpa, new_len, false);
@@ -34,6 +66,7 @@ pub const TypeErasedRegistry = struct {
             self.data = try gpa.realloc(self.data, new_len);
         }
         try self.id2num.ensureTotalCapacity(gpa, @intCast(new_len));
+        try self.data2num.ensureTotalCapacity(gpa, @intCast(new_len));
     }
 
     fn newNumericId(self: *TypeErasedRegistry, gpa: Allocator, id: Identifier) Allocator.Error!RegistryEntryId {
@@ -52,7 +85,7 @@ pub const TypeErasedRegistry = struct {
             break :blk it.next() orelse {
                 const next_idx = self.nid_mask.capacity();
                 if (next_idx >= max_id) return error.OutOfMemory;
-                const new_len = next_idx + (2 * @bitSizeOf(usize));
+                const new_len = next_idx + (2 * @bitSizeOf(usize)); // NOTE: might cause issues in some specific cases
                 try self.resizeIfNeeded(gpa, new_len);
                 self.nid_continuous = @as(IdInt, @intCast(next_idx)) +| 1;
                 break :blk next_idx;
@@ -105,6 +138,7 @@ pub const TypeErasedRegistry = struct {
     nid_continuous: ?IdInt = 0,
     /// Named ids to numeric ids
     id2num: std.HashMapUnmanaged(Identifier, IdInt, Identifier.HashCtx, std.hash_map.default_max_load_percentage) = .empty,
+    data2num: std.AutoHashMapUnmanaged(*const anyopaque, IdInt) = .empty,
     /// Named ids
     ids: []Identifier = &.{},
     data: []*const anyopaque = &.{},
@@ -220,6 +254,10 @@ pub const TypeErasedRegistry = struct {
             return self.type_erased.iterator();
         }
 
+        pub inline fn idMap(self: *const Dynamic) IdMap {
+            return self.type_erased.idMap();
+        }
+
         pub inline fn register(self: *Dynamic, options: Dynamic.RegisterOptions, value: *const anyopaque) RegisterError!RegistryEntryId {
             var out: RegistryEntryId = undefined;
             try self.registerInto(options, value, &out);
@@ -241,6 +279,14 @@ pub const TypeErasedRegistry = struct {
             return self.type_erased.registerMany(.{ .gpa = options.gpa, .arena = aa.allocator() }, entries, out);
         }
 
+        pub inline fn getEntryId(self: *const Dynamic, data: *const anyopaque) RegistryEntryId {
+            return self.type_erased.getEntryId(data);
+        }
+
+        pub inline fn getNamedEntryId(self: *const Dynamic, id: Identifier) RegistryEntryId {
+            return self.type_erased.getNamedEntryId(id);
+        }
+
         pub inline fn getEntry(self: *const Dynamic, nid: RegistryEntryId) ?*const anyopaque {
             return self.type_erased.getEntry(nid);
         }
@@ -257,6 +303,7 @@ pub const TypeErasedRegistry = struct {
     pub fn deinit(self: *TypeErasedRegistry, gpa: Allocator) void {
         self.nid_mask.deinit(gpa);
         self.id2num.deinit(gpa);
+        self.data2num.deinit(gpa);
         gpa.free(self.ids);
         gpa.free(self.data);
     }
@@ -268,9 +315,19 @@ pub const TypeErasedRegistry = struct {
         self.id2num.clearRetainingCapacity();
     }
 
+    /// Rehashes the internal hashmaps for better lookup time.
+    /// 
+    /// Asserts that:
+    ///   - There is no holes in the numeric id map
+    ///   - There is no duplicate `Identifier`
+    ///   - There is no duplicate data
+    ///
+    /// Freezes the registry so that no insertion is possible.
     pub fn freeze(self: *TypeErasedRegistry) void {
         self.id2num.rehash(Identifier.HashCtx{});
-        self.frozen = true;
+        self.data2num.rehash(std.hash_map.AutoContext(*const anyopaque){});
+
+        const n = self.id2num.count();
         var it = self.nid_mask.iterator(.{});
         var _count: usize = 0;
         while (it.next()) |idx| : (_count += 1) {
@@ -278,6 +335,10 @@ pub const TypeErasedRegistry = struct {
                 self.type, @intFromPtr(self), idx, _count,
             });
         }
+        assert(n == _count);
+        assert(n == self.data2num.count()); // Entry with equal data
+
+        self.frozen = true;
     }
 
     pub inline fn count(self: *const TypeErasedRegistry) usize {
@@ -286,6 +347,13 @@ pub const TypeErasedRegistry = struct {
 
     pub fn iterator(self: *const TypeErasedRegistry) Iterator {
         return .{ .reg = self };
+    }
+
+    pub fn idMap(self: *const TypeErasedRegistry) IdMap {
+        return .{
+            .userdata = @constCast(self),
+            .vtable = idmap_vtable,
+        };
     }
 
     pub inline fn register(self: *TypeErasedRegistry, options: RegisterOptions, value: *anyopaque) RegisterError!RegistryEntryId {
@@ -337,12 +405,45 @@ pub const TypeErasedRegistry = struct {
             const idx = @backingInt(nid_out.*);
             logger.debug("  - Set id {d} to {f}", .{ idx, id.alt(.omit_minecraft) });
             self.id2num.putAssumeCapacityNoClobber(id, idx);
+            self.data2num.putAssumeCapacityNoClobber(entry.value, idx);
             self.data[idx] = entry.value;
         }
     }
 
+    pub fn getEntryId(self: *const TypeErasedRegistry, data: *const anyopaque) RegistryEntryId {
+        if (self.data2num.get(data)) |idx| {
+            const nid = RegistryEntryId.validate(@fromBackingInt(idx));
+            const size = @min(self.nid_mask.count(), self.ids.len, self.data.len);
+            if (idx >= size or !self.nid_mask.isSet(idx)) {
+                @branchHint(.unlikely);
+                logger.warn("Ghost entry discovered in registry.{t}@{x} for @{x:0>16}: FIX YO REGISTRY DAWG", .{ self.type, @intFromPtr(self), @intFromPtr(data) });
+                assert(@constCast(&self.data2num).remove(data));
+                if (idx < size) @constCast(&self.nid_mask).unset(idx);
+                return null;
+            }
+            return nid;
+        }
+        return .invalid;
+    }
+
+    pub fn getNamedEntryId(self: *const TypeErasedRegistry, id: Identifier) RegistryEntryId {
+        if (self.id2num.get(id)) |idx| {
+            const nid = RegistryEntryId.validate(@fromBackingInt(idx));
+            const size = @min(self.nid_mask.count(), self.ids.len, self.data.len);
+            if (idx >= size or !self.nid_mask.isSet(idx)) {
+                @branchHint(.unlikely);
+                logger.warn("Ghost entry discovered in registry.{t}@{x} for {f}: FIX YO REGISTRY DAWG", .{ self.type, @intFromPtr(self), id.alt(.omit_minecraft) });
+                assert(@constCast(&self.id2num).remove(id));
+                if (idx < size) @constCast(&self.nid_mask).unset(idx);
+                return null;
+            }
+            return nid;
+        }
+        return .invalid;
+    }
+
     pub fn getEntry(self: *const TypeErasedRegistry, nid: RegistryEntryId) ?*const anyopaque {
-        const idx = @backingInt(nid);
+        const idx = @backingInt(nid.validate());
         const size = @min(self.nid_mask.capacity(), self.ids.len, self.data.len);
         if (idx >= size or !self.nid_mask.isSet(idx)) return null;
         return self.data[idx];
@@ -543,11 +644,15 @@ pub fn Registry(comptime SubType: type) type {
             return .{ .type_erased = self.type_erased.iterator() };
         }
 
-        pub inline fn register(self: *Self, options: TypeErasedRegistry.RegisterOptions, value: *SubType) TypeErasedRegistry.RegisterError!RegistryEntryId {
+        pub inline fn idMap(self: *const Self) IdMap {
+            return self.type_erased.idMap();
+        }
+
+        pub inline fn register(self: *Self, options: TypeErasedRegistry.RegisterOptions, value: *const SubType) TypeErasedRegistry.RegisterError!RegistryEntryId {
             return self.type_erased.register(options, value);
         }
 
-        pub inline fn registerInto(self: *Self, options: TypeErasedRegistry.RegisterOptions, value: *SubType, out: *RegistryEntryId) TypeErasedRegistry.RegisterError!void {
+        pub inline fn registerInto(self: *Self, options: TypeErasedRegistry.RegisterOptions, value: *const SubType, out: *RegistryEntryId) TypeErasedRegistry.RegisterError!void {
             return self.type_erased.registerInto(options, value, out);
         }
 
@@ -555,11 +660,19 @@ pub fn Registry(comptime SubType: type) type {
             return self.type_erased.registerMany(options, entries, out);
         }
 
-        pub inline fn getEntry(self: *const Self, nid: RegistryEntryId) ?*SubType {
+        pub inline fn getEntryId(self: *const Self, data: *const SubType) RegistryEntryId {
+            return self.type_erased.getEntryId(data);
+        }
+
+        pub inline fn getNamedEntryId(self: *const Self, id: Identifier) RegistryEntryId {
+            return self.type_erased.getNamedEntryId(id);
+        }
+
+        pub inline fn getEntry(self: *const Self, nid: RegistryEntryId) ?*const SubType {
             return @ptrCast(@alignCast(self.type_erased.getEntry(nid)));
         }
 
-        pub inline fn getNamedEntry(self: *const Self, id: Identifier) ?*SubType {
+        pub inline fn getNamedEntry(self: *const Self, id: Identifier) ?*const SubType {
             return @ptrCast(@alignCast(self.type_erased.getNamedEntry(id)));
         }
     };
@@ -598,6 +711,10 @@ pub fn DynamicRegistry(comptime SubType: type) type {
             return .{ .type_erased = self.type_erased.iterator() };
         }
 
+        pub inline fn idMap(self: *const Self) IdMap {
+            return self.type_erased.idMap();
+        }
+
         pub inline fn register(self: *Self, options: TypeErasedRegistry.Dynamic.RegisterOptions, value: *const SubType) TypeErasedRegistry.RegisterError!RegistryEntryId {
             return self.type_erased.register(options, value);
         }
@@ -608,6 +725,14 @@ pub fn DynamicRegistry(comptime SubType: type) type {
 
         pub inline fn registerMany(self: *Self, options: TypeErasedRegistry.Dynamic.RegisterManyOptions, entries: []const TypeErasedRegistry.RegisterManyEntry, out: []RegistryEntryId) TypeErasedRegistry.RegisterError!void {
             return self.type_erased.registerMany(options, entries, out);
+        }
+
+        pub inline fn getEntryId(self: *const Self, data: *const SubType) RegistryEntryId {
+            return self.type_erased.getEntryId(data);
+        }
+
+        pub inline fn getNamedEntryId(self: *const Self, id: Identifier) RegistryEntryId {
+            return self.type_erased.getNamedEntryId(id);
         }
 
         pub inline fn getEntry(self: *const Self, nid: RegistryEntryId) ?*const SubType {

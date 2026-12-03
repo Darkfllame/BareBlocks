@@ -16,6 +16,7 @@ pub const PlayerManager = @import("PlayerManager.zig");
 pub const RefCount = @import("RefCount.zig");
 pub const Server = @import("Server.zig");
 pub const Phaser = @import("Phaser.zig");
+pub const IdMap = @import("IdMap.zig");
 
 pub const IntProvider = value_providers.IntProvider;
 pub const FloatProvider = value_providers.FloatProvider;

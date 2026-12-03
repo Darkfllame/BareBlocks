@@ -46,7 +46,9 @@ pub const std_options_debug_io = zio.debug_io;
 
 pub fn main(init: std.process.Init.Minimal) !@typeInfo(@typeInfo(@TypeOf(asyncMain)).@"fn".return_type.?).error_union.payload {
     // Initialization code STRAIGHT stolen from std/start.zig
-    var sa = if (use_safe_allocator) std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+    var sa = if (use_safe_allocator) std.heap.SafeAllocator.init(std.heap.page_allocator, .{
+        .stack_trace_frames = 16,
+    });
     defer _ = if (use_safe_allocator) sa.deinit();
 
     const gpa = if (use_safe_allocator)
@@ -90,13 +92,7 @@ pub fn main(init: std.process.Init.Minimal) !@typeInfo(@typeInfo(@TypeOf(asyncMa
         return err;
     };
 
-    const io = zio_runtime.blockingIo();
-
-    // const si= std.debug.getSelfDebugInfo() catch unreachable;
-    // _=try si.getModuleName(io, @intFromPtr(&main));
-    // _=try si.getModuleName(io, @intFromPtr(&crypto.EVP_PKEY_CTX_new_id));
-
-    var main_fut = io.async(asyncMain, .{ .{
+    var jh = try zio_runtime.spawn(asyncMain, .{ .{
         .minimal = init,
         .arena = &global_arena,
         .gpa = gpa,
@@ -105,7 +101,7 @@ pub fn main(init: std.process.Init.Minimal) !@typeInfo(@typeInfo(@TypeOf(asyncMa
         .preopens = preopens,
     }, &zio_runtime });
 
-    return main_fut.await(io);
+    return jh.join();
 }
 
 fn asyncMain(init: std.process.Init, rt: *zio.Runtime) !void {

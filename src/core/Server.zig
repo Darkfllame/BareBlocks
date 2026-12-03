@@ -682,7 +682,7 @@ pub fn init(self: *Server, options: InitOptions) InitError!void {
         logger.warn("Failed to run chunk pregen", .{});
     };
 
-    try self.group.concurrent(io, tickSynchronizer, .{self});
+    zio.Group.fromStd(&self.group).spawnBlocking(tickSynchronizer, .{self}) catch return error.ConcurrencyUnavailable;
 
     try self.player_man.init(self, &self.group);
 }

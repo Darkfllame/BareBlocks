@@ -1,10 +1,8 @@
-const PalettedContainer = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../core.zig");
 
-const TypeErasedRegistry = core.registry.TypeErasedRegistry;
-const RegistryEntryId = core.registry.RegistryEntryId;
+const IdMap = core.IdMap;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -37,15 +35,14 @@ pub const Configuration = struct {
 
     pub const CreateMode = enum { single_value, linear, hashmap, global };
 
-    pub fn createPalette(self: Configuration, allocator: Allocator, strategy: *const Strategy, entries: []const RegistryEntryId) Allocator.Error!Palette {
-        _ = strategy; // autofix
+    pub fn createPalette(self: Configuration, allocator: Allocator, strategy: *const Strategy, entries: []const IdMap.Data) Allocator.Error!Palette {
         switch (self.create_mode) {
             .single_value => {
                 assert(self.always_repack == false);
                 assert(self.bits_in_memory == 0);
                 assert(self.bits_in_storage == 0);
-                assert(entries.len == 1);
-                return .{ .single_value = entries[0] };
+                assert(entries.len <= 1);
+                return .{ .single_value = if (entries.len == 0) null else entries[0] };
             },
             .linear => {
                 assert(self.always_repack == false);
@@ -55,9 +52,9 @@ pub const Configuration = struct {
                 const values_len = @as(usize, 1) << @intCast(bits);
                 assert(entries.len <= values_len);
 
-                const values = try allocator.alloc(RegistryEntryId, values_len);
+                const values = try allocator.alloc(IdMap.Data, values_len);
                 @memcpy(values[0..entries.len], entries);
-                @memcpy(values[entries.len..], @as(RegistryEntryId, @fromBackingInt(0)));
+                @memset(values[entries.len..], IdMap.Data.zero);
 
                 return .{ .linear = .{
                     .values = values,
@@ -69,27 +66,34 @@ pub const Configuration = struct {
                 assert(self.always_repack == false);
                 assert(self.bits_in_memory == self.bits_in_storage);
 
-                const bits = self.bits_in_memory;
-                const values_len = @as(usize, 1) << @intCast(bits);
-
                 var pal = Palette{ .hashmap = .{
                     .map = .empty,
                     .by_id = &.{},
                     .next_id = 0,
                     .size = 0,
+                    .bits = self.bits_in_memory,
                 } };
 
                 const hm = &pal.hashmap;
 
-                // hm.by_id = try all
-                try hm.map.ensureTotalCapacity(allocator, values_len);
+                hm.by_id = try allocator.alloc(IdMap.Data, entries.len);
+                errdefer allocator.free(hm.by_id);
+                @memset(hm.by_id, IdMap.Data.zero);
+
+                try hm.map.ensureTotalCapacity(allocator, entries.len);
 
                 for (entries) |value| {
                     const id = hm.next_id;
                     hm.next_id += 1;
 
                     hm.map.putAssumeCapacity(value, id);
+                    hm.by_id[id] = value;
                 }
+
+                hm.map.rehash(std.hash_map.AutoContext(IdMap.Data));
+            },
+            .global => {
+                return .{ .global = strategy.global_map };
             },
         }
     }
@@ -100,17 +104,17 @@ pub const Strategy = struct {
         return std.math.log2_int_ceil(usize, count);
     }
 
-    global_map: *const TypeErasedRegistry, // TODO: Not always a plain registry
+    global_map: IdMap,
     max_bits_in_memory: u8,
     entry_count: usize,
     mode: Mode,
 
     pub const Mode = enum(u8) { block_states = 4, biomes = 2 }; // Also represents the `bitsPerAxis` variable.
 
-    pub fn init(registry: *const TypeErasedRegistry, mode: Mode) Strategy {
+    pub fn init(global_map: IdMap, mode: Mode) Strategy {
         return .{
-            .global_map = registry,
-            .max_bits_in_memory = minimumBitsRequiredForDistinctValues(registry.count()),
+            .global_map = global_map,
+            .max_bits_in_memory = minimumBitsRequiredForDistinctValues(global_map.size()),
             .bits_per_axis = @backingInt(mode),
             .entry_count = 1 << (@backingInt(mode) * 3),
             .mode = mode,
@@ -136,6 +140,17 @@ pub const Strategy = struct {
     pub fn getConfigurationForPaletteSize(self: *const Strategy, palette_size: usize) Configuration {
         const bits = minimumBitsRequiredForDistinctValues(palette_size);
         return self.getConfigurationForBitCount(bits);
+    }
+
+    pub fn getIndex(self: *const Strategy, x: u32, y: u32, z: u32) usize {
+        const shift = @backingInt(self.mode);
+        const mask = (@as(u32, 1) << shift) - 1;
+
+        assert((x & mask) == x);
+        assert((y & mask) == y);
+        assert((z & mask) == z);
+
+        return (((y << shift) | z) << shift) | z;
     }
 };
 
@@ -344,18 +359,56 @@ pub const BitStorage = struct {
 };
 
 pub const Palette = union {
-    single_value: RegistryEntryId,
+    single_value: ?IdMap.Data,
     linear: struct {
-        values: []const RegistryEntryId,
+        values: []const IdMap.Data,
         bits: u8,
         size: usize,
     },
     hashmap: struct {
-        map: std.AutoHashMapUnmanaged(RegistryEntryId, u32),
-        by_id: []const RegistryEntryId,
+        map: std.AutoHashMapUnmanaged(IdMap.Data, u32),
+        by_id: []const IdMap.Data,
         next_id: u32,
         size: usize,
         bits: u8,
     },
-    global: void, // TODO
+    global: IdMap,
+
+    pub const IdResult = union(enum) {
+        id: u32,
+        /// bits
+        resize: u8,
+    };
+
+    pub fn idFor(self: *Palette, config: Configuration, value: IdMap.Data) IdResult {
+        switch (config.create_mode) {
+            .single_value => {
+                if (self.single_value) |sv| if (sv != value) {
+                    return .{ .resize = 1 };
+                };
+
+                self.single_value = value;
+                return .{ .id = 0 };
+            },
+            else => @panic("TODO"),
+        }
+    }
+    pub fn valueFor(self: *Palette, config: Configuration, id: u32) IdMap.Data {
+        switch (config.create_mode) {
+            .single_value => {
+                if (self.single_value) |sv| if (id == 0) return sv;
+                std.debug.panic("Missing Palette entry for id {d}", .{id});
+            },
+            else => @panic("TODO"),
+        }
+    }
+    pub fn getSize(self: *Palette, config: Configuration) usize {
+        switch (config.create_mode) {
+            .single_value => {
+                _=self.single_value.?;
+                return 1;
+            },
+            else => @panic("TODO"),
+        }
+    }
 };

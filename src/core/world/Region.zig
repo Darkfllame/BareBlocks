@@ -25,10 +25,10 @@ const SectionIndex = @Int(.unsigned, std.math.log2(max_sections_per_regions));
 
 const RegionSectionPosition = packed struct(SectionIndex) {
     x: Unit,
-    y: Unit,
+    z: Unit,
 
     /// Should be a u4
-    pub const Unit = @Int(.unsigned, std.math.log2(region_side_length));
+    pub const Unit = @Int(.unsigned, std.math.log2(region_section_length));
 };
 
 fn verticalSectionsCount(dim: *const DimensionProperties) usize {
@@ -36,27 +36,38 @@ fn verticalSectionsCount(dim: *const DimensionProperties) usize {
     return @divFloor(vanilla_count + 1, vanilla_per_section);
 }
 
-fn getSectionAtRaw(self: *Region, dim: *const DimensionProperties, pos: core.BlockPosition) *Section {
-    if (pos.x >= region_side_length or pos.z >= region_side_length) {
-        logger.warn("Postion {f} inside region {*} outside of bounds, is this intentional ?", .{ pos, self });
-    }
+fn splitBlockPosition(dim: *const DimensionProperties, pos: core.BlockPosition) ?struct {
+    chunk_index: RegionSectionPosition,
+    v_off: usize,
+    sec_bpos: Section.SectionBlockPosition,
+    vanilla_chunk_meta: u3,
+} {
+    if (pos.x < 0 or pos.x >= region_side_length or
+        pos.z < 0 or pos.z >= region_side_length or
+        pos.y >= dim.buildRange()) return null;
 
-    const build_height = dim.buildRange();
-    const vsc = verticalSectionsCount(dim);
+    const sec_bpos = Section.SectionBlockPosition{
+        .x = @intCast(@mod(pos.x, Section.side_length)),
+        .z = @intCast(@mod(pos.z, Section.side_length)),
+        .y = @intCast(@mod(pos.y, Section.side_length)),
+    };
 
-    const rel_y = pos.y - dim.height.min;
-    const x: usize = @intCast(@rem(pos.x, region_side_length));
-    const z: usize = @intCast(@rem(pos.z, region_side_length));
-    const index = x * region_section_length + z;
+    return .{
+        .chunk_index = .{
+            .x = @intCast(@divFloor(pos.x, Section.side_length)),
+            .z = @intCast(@divFloor(pos.z, Section.side_length)),
+        },
+        .v_off = pos.y / Section.side_length,
+        .sec_bpos = sec_bpos,
+        .vanilla_chunk_meta = sec_bpos.vanillaMeta(),
+    };
+}
 
+fn getChunkAtRaw(self: *Region, pos: RegionSectionPosition) *ChunkMeta {
+    const index = @backingInt(pos);
     assert(self.chunk_mask.isSet(index));
-    assert(rel_y >= 0);
-    assert(rel_y < build_height);
 
-    const section_index = self.chunk_meta[index].start_index * vsc;
-    const offset = @rem(@as(usize, @intCast(rel_y)), vsc);
-
-    return &self.sections.items[section_index + offset];
+    return self.chunk_meta[index];
 }
 
 // NOTE:
@@ -82,40 +93,10 @@ pub const VanillaChunkData = struct {
     ///
     /// `null` if encoding is required first.
     baked_data: ?[]u8 = null,
-    heightmap: [vanilla_per_section * vanilla_per_section]HeightmapValue, // TODO: compact values to only take 128 bytes instead of 256
-    light_map: LightMasks,
+    heightmap: std.EnumArray(HeightmapType, [16 * 16]u16),
 };
 
-/// Light map of a single section
-pub const LightMasks = struct {
-    fn masks(self: *const LightMasks, dim: *const DimensionProperties, vanilla_chunk_offset: u2, which: u1) struct { usize, [*]std.bit_set.Dynamic.MaskInt } {
-        const bit_count = verticalSectionsCount(dim);
-        const masks_per_set = @divCeil(bit_count, @bitSizeOf(std.bit_set.Dynamic.MaskInt));
-        const index = (vanilla_per_section * vanilla_per_section) * which + vanilla_chunk_offset * masks_per_set;
-        return .{ bit_count, self.masks_data[index..] };
-    }
-
-    /// [2][vanilla_per_section * vanilla_per_section][verticalSectionsCount(dim) / 64]usize
-    masks_data: [*]std.bit_set.Dynamic.MaskInt,
-
-    /// DO NOT RESIZE THE BITSET
-    pub fn skyLightMask(self: *const LightMasks, dim: *const DimensionProperties, vanilla_chunk_offset: u2) std.bit_set.Dynamic {
-        const bit_count, const _masks = self.masks(dim, vanilla_chunk_offset, 0);
-        return .{ .bit_length = bit_count, .masks = _masks };
-    }
-
-    /// DO NOT RESIZE THE BITSET
-    pub fn blockLightMask(self: *const LightMasks, dim: *const DimensionProperties, vanilla_chunk_offset: u2) std.bit_set.Dynamic {
-        const bit_count, const _masks = self.masks(dim, vanilla_chunk_offset, 1);
-        return .{ .bit_length = bit_count, .masks = _masks };
-    }
-};
-
-pub const HeightmapValue = packed struct(u3) {
-    world_surface: bool = false,
-    motion_blocking: bool = false,
-    blocking_no_leaves: bool = false,
-};
+pub const HeightmapType = enum { world_surface, motion_blocking, blocking_no_leaves };
 
 pub const ChunkMeta = struct {
     mutex: zio.Mutex,
@@ -186,7 +167,7 @@ pub const Section = struct {
 
     data: OctreeBranch,
     palette: BlockPalette,
-    light_data: [vanilla_per_section * vanilla_per_section * vanilla_per_section][2]?*[16 * 16 * 16 / 2]u8,
+    light_data: [vanilla_per_section * vanilla_per_section * vanilla_per_section][2]LightData,
 
     pub const side_length = 32;
     pub const total_blocks = side_length * side_length * side_length;
@@ -195,13 +176,63 @@ pub const Section = struct {
     pub const PaletteSize = @Int(.unsigned, std.math.log2_int_ceil(u16, total_blocks + 1));
     pub const BlockIndex = @Int(.unsigned, std.math.log2(total_blocks));
     pub const RawData = if (utils.is_safe) []BlockIndex else [*]BlockIndex;
-    pub const SectionBlockPosition = packed struct {
+    pub const SectionBlockPosition = packed struct(BlockIndex) {
         x: Unit,
         z: Unit,
         y: Unit,
 
         pub const Unit = @Int(.unsigned, max_octree_depth);
         pub const Shift = std.math.Log2Int(SectionBlockPosition.Unit);
+
+        pub fn vanillaMeta(self: SectionBlockPosition) u3 {
+            const x = self.x / 16;
+            assert((x & 1) == x);
+            const z = self.y / 16;
+            assert((z & 1) == z);
+            const y = self.z / 16;
+            assert((y & 1) == y);
+            return @intCast((y << 2) | (z << 1) | x);
+        }
+    };
+
+    pub const LightData = enum(usize) {
+        pitch_black = 0,
+        lit_up = 15,
+        /// Any other value is a valid `Raw` pointer.
+        _,
+
+        /// 4 bits per value.
+        pub const Raw = [16 * 16 * 16 / 2]u8;
+
+        pub fn getValueAt(self: LightData, pos: SectionBlockPosition) u4 {
+            switch (@backingInt(self)) {
+                0...15 => |v| return @intCast(v),
+                else => {},
+            }
+            const byte_index = @backingInt(pos) / 2;
+            const shift: u3 = @intCast((@backingInt(pos) % 2) * 4);
+            const ptr: *Raw = @ptrFromInt(@backingInt(self));
+            return @truncate(ptr[byte_index] >> shift);
+        }
+
+        pub fn setValueAt(self: *LightData, gpa: Allocator, pos: SectionBlockPosition, value: u4) Allocator.Error!void {
+            const current_level = self.getValueAt(pos);
+            if (current_level == value) return;
+
+            const ptr: *Raw = sw: switch (self.*) {
+                .pitch_black, .lit_up => {
+                    const raw = try gpa.create(Raw);
+                    self.* = @fromBackingInt(@intFromPtr(raw));
+                    @memset(raw, @as(u8, current_level) * 0x11); // splat the current level on both nibbles
+                    break :sw raw;
+                },
+                _ => |v| @ptrFromInt(@backingInt(v)),
+            };
+            const byte_index = @backingInt(pos) / 2;
+            const shift: u3 = @intCast((@backingInt(pos) % 2) * 4);
+            const byte = ptr[byte_index];
+            ptr[byte_index] = (byte & (@as(u8, 0xFF) >> shift)) | (@as(u8, value) << shift);
+        }
     };
 
     /// The idea is that chunks further away from players probably don't need to be fully
@@ -392,7 +423,7 @@ pub const Section = struct {
         self.* = Section{
             .data = .{ .leaf = 0 },
             .palette = .empty,
-            .light_data = @splat(@splat(null)),
+            .light_data = @splat(.{ .pitch_black, .lit_up }),
         };
         const id = try self.palette.newId(gpa, empty_state);
         assert(id == 0);
@@ -442,13 +473,13 @@ pub const Section = struct {
                     return; // already set
                 }
                 switch (depth) {
-                    0 => {
+                    0...1 => {
                         const nodes = try gpa.create([8]OctreeBranch);
                         @memset(nodes, br.*);
                         br.* = .{ .branches = nodes };
                         continue :sw br.*;
                     },
-                    1...max_octree_depth - 2 => {
+                    2...max_octree_depth - 2 => {
                         const raw_side_len = @as(PaletteSize, side_length) >> @intCast(depth);
                         const raw_len = raw_side_len * raw_side_len * raw_side_len;
 
@@ -522,26 +553,21 @@ pub fn deinit(self: *Region, dim: *const DimensionProperties, gpa: Allocator) vo
 }
 
 pub fn getBlock(self: *Region, dim: *const DimensionProperties, pos: core.BlockPosition) BlockStateId {
-    const sec_pos = core.BlockPosition{
-        .x = @rem(pos.x, region_side_length),
-        .y = pos.y,
-        .z = @rem(pos.z, region_side_length),
-    };
+    self.mutex.lockUncancelable();
+    defer self.mutex.unlock();
+    
+    const positions = splitBlockPosition(dim, pos).?;
 
-    const index = @as(usize, @intCast(sec_pos.x)) * region_section_length + @as(usize, @intCast(sec_pos.z));
+    if (!self.chunk_mask.isSet(@backingInt(positions.chunk_index))) return self.default_state;
 
-    if (!self.chunk_mask.isSet(index)) return self.default_state;
+    const meta = self.getChunkAtRaw(positions.chunk_index);
+    // const vsc = verticalSectionsCount(dim);
 
-    const block_pos = Section.SectionBlockPosition{
-        // This is so ugly OH MY DAYS
-        .x = @intCast(@as(@Int(.unsigned, @bitSizeOf(@FieldType(core.BlockPosition, "x"))), @bitCast(sec_pos.x)) % Section.side_length),
-        .y = @intCast(@as(@Int(.unsigned, @bitSizeOf(@FieldType(core.BlockPosition, "y"))), @bitCast(sec_pos.y)) % Section.side_length),
-        .z = @intCast(@as(@Int(.unsigned, @bitSizeOf(@FieldType(core.BlockPosition, "z"))), @bitCast(sec_pos.z)) % Section.side_length),
-    };
+    meta.mutex.lockUncancelable();
+    defer meta.mutex.unlock();
 
-    const section = self.getSectionAtRaw(dim, sec_pos);
-
-    return section.getBlock(block_pos);
+    // meta.start_index
+    unreachable;
 }
 
 pub fn setBlock(
@@ -600,6 +626,8 @@ pub fn setBlock(
 
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Section);
+    std.testing.refAllDecls(Section.LightData);
 }
 
 test Section {
