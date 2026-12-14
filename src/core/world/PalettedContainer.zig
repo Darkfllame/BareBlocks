@@ -1,3 +1,4 @@
+const PalettedContainer = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../core.zig");
@@ -6,9 +7,48 @@ const IdMap = core.IdMap;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+fn createOrReuseData(self: *PalettedContainer, gpa: Allocator, old: ?Data, target_bits: u8) Allocator.Error!Data {
+    const config = self.strategy.getConfigurationForBitCount(target_bits);
+    if (old) |old_data| if (config.eql(old_data.configuration)) return old_data;
+
+    const palette = try config.createPalette(gpa, &self.strategy, &.{});
+    errdefer palette.deinit(config, gpa);
+
+    const storage = if (config.bits_in_memory == 0)
+        BitStorage.initZeroBits(self.strategy.entry_count)
+    else
+        try BitStorage.init(gpa, config.bits_in_memory, self.strategy.entry_count);
+    return .{
+        .configuration = config,
+        .storage = storage,
+        .palette = palette,
+    };
+}
+
+/// `net.minecraft.world.level.chunk.PalettedContainer::onResize` but a bit modified.
+fn idFor(self: *PalettedContainer, gpa: Allocator, data: IdMap.Data) u32 {
+    const bits = switch (self.data.palette.idFor(self.data.configuration, data)) {
+        .id => |id| return id,
+        .resize => |bits| bits,
+    };
+
+    {
+        const old_data = self.data;
+        const new_data = try self.createOrReuseData(old_data, bits);
+        errdefer new_data.deinit(gpa); // prob unecessary but just in case yk
+        new_data.copyFrom(old_data);
+
+        self.data = new_data;
+        old_data.deinit(gpa);
+    }
+
+    return self.data.palette.idFor(self.data.configuration, data).id;
+}
+
 strategy: Strategy,
 data: Data,
 
+// About 4 bytes (19 bits) with a 1 byte alignment. Cheap copy.
 pub const Configuration = struct {
     fn simple(cmode: CreateMode, bits: u8) Configuration {
         return .{
@@ -81,6 +121,7 @@ pub const Configuration = struct {
                 @memset(hm.by_id, IdMap.Data.zero);
 
                 try hm.map.ensureTotalCapacity(allocator, entries.len);
+                errdefer hm.map.deinit(allocator);
 
                 for (entries) |value| {
                     const id = hm.next_id;
@@ -96,6 +137,13 @@ pub const Configuration = struct {
                 return .{ .global = strategy.global_map };
             },
         }
+    }
+
+    pub fn eql(self: Configuration, other: Configuration) bool {
+        return self.always_repack == other.always_repack and
+            self.bits_in_memory == other.bits_in_memory and
+            self.bits_in_storage == other.bits_in_storage and
+            self.create_mode == other.create_mode;
     }
 };
 
@@ -158,6 +206,34 @@ pub const Data = struct {
     configuration: Configuration,
     storage: BitStorage,
     palette: Palette,
+
+    pub fn deinit(self: *Data, allocator: Allocator) void {
+        self.storage.deinit(allocator);
+        self.palette.deinit(self.configuration, allocator);
+    }
+
+    /// Assumes the data in `from` fits in `self`.
+    pub fn copyFrom(self: *Data, from: *const Data) void {
+        if (from.palette.getSize(from.configuration) == 1) {
+            const value = from.palette.valueFor(from.configuration, 0);
+            self.storage.fill(self.palette.idFor(self.configuration, value));
+            return;
+        }
+
+        var last_old_id: ?u32 = null;
+        var new_id: ?u32 = null;
+
+        for (0..from.storage.size) |i| {
+            const old_id = from.storage.get(i);
+            if (old_id != last_old_id) {
+                const value = from.palette.valueFor(from.configuration, old_id);
+                new_id = self.palette.idFor(self.configuration, value).id;
+                last_old_id = old_id;
+            }
+
+            self.storage.set(i, new_id.?);
+        }
+    }
 };
 
 pub const BitStorage = struct {
@@ -270,10 +346,10 @@ pub const BitStorage = struct {
         };
     }
 
-    pub fn init(gpa: Allocator, bits: u8, size: usize) Allocator.Error!BitStorage {
+    pub fn init(allocator: Allocator, bits: u8, size: usize) Allocator.Error!BitStorage {
         assert(bits >= 1 and bits <= 32);
 
-        const data = try gpa.alloc(u64, @divCeil(size * bits, 64));
+        const data = try allocator.alloc(u64, @divCeil(size * bits, 64));
         @memset(data, 0);
 
         return initWithData(bits, size, data);
@@ -298,10 +374,10 @@ pub const BitStorage = struct {
         };
     }
 
-    pub fn deinit(self: *BitStorage, gpa: Allocator) void {
+    pub fn deinit(self: *BitStorage, allocator: Allocator) void {
         if (self.bits == 0) return;
 
-        gpa.free(self.getData());
+        allocator.free(self.getData());
         self.* = undefined;
     }
 
@@ -380,6 +456,17 @@ pub const Palette = union {
         resize: u8,
     };
 
+    pub fn deinit(self: *Palette, config: Configuration, allocator: Allocator) void {
+        switch (config.create_mode) {
+            .single_value, .global => {},
+            .linear => allocator.free(self.linear.values),
+            .hash_map => {
+                self.hashmap.map.deinit(allocator);
+                allocator.free(self.hashmap.by_id);
+            },
+        }
+    }
+
     pub fn idFor(self: *Palette, config: Configuration, value: IdMap.Data) IdResult {
         switch (config.create_mode) {
             .single_value => {
@@ -390,25 +477,87 @@ pub const Palette = union {
                 self.single_value = value;
                 return .{ .id = 0 };
             },
+            .linear => {
+                for (self.linear.values, 0..) |data, i| {
+                    if (data == value) return .{ .id = @intCast(i) };
+                }
+
+                const index = self.linear.size;
+                if (index < self.linear.values.len) {
+                    self.linear.values[index] = value;
+                    self.linear.size += 1;
+                    return .{ .id = @intCast(index) };
+                } else {
+                    return .{ .resize = self.linear.bits + 1 };
+                }
+            },
             else => @panic("TODO"),
         }
     }
+
     pub fn valueFor(self: *Palette, config: Configuration, id: u32) IdMap.Data {
         switch (config.create_mode) {
             .single_value => {
                 if (self.single_value) |sv| if (id == 0) return sv;
-                std.debug.panic("Missing Palette entry for id {d}", .{id});
+            },
+            .linear => {
+                if (id < self.linear.size) {
+                    return self.linear.values[id];
+                }
             },
             else => @panic("TODO"),
         }
+        std.debug.panic("Missing Palette entry for id {d}.", .{id});
     }
+
     pub fn getSize(self: *Palette, config: Configuration) usize {
         switch (config.create_mode) {
             .single_value => {
-                _=self.single_value.?;
+                _ = self.single_value.?;
                 return 1;
             },
+            .linear => return self.linear.size,
             else => @panic("TODO"),
         }
     }
 };
+
+pub fn init(allocator: Allocator, initial_value: IdMap.Data, strategy: Strategy) PalettedContainer {
+    var self = PalettedContainer{
+        .strategy = strategy,
+        .data = undefined,
+    };
+    self.data = try self.createOrReuseData(allocator, null, 0);
+    _ = self.data.palette.idFor(self.data.configuration, initial_value).id;
+}
+
+pub fn deinit(self: *PalettedContainer, allocator: Allocator) void {
+    self.data.deinit(allocator);
+}
+
+pub fn getAndSet(self: *PalettedContainer, gpa: Allocator, x: u32, y: u32, z: u32, value: IdMap.Data) Allocator.Error!IdMap.Data {
+    return self.getAndSetIndex(gpa, self.strategy.getIndex(x, y, z), value);
+}
+
+pub fn getAndSetIndex(self: *PalettedContainer, gpa: Allocator, index: usize, value: IdMap.Data) Allocator.Error!IdMap.Data {
+    const id = try self.idFor(gpa, value);
+    const old_id = self.data.storage.getAndSet(index, id);
+    return self.data.palette.valueFor(self.data.configuration, old_id);
+}
+
+pub fn set(self: *PalettedContainer, gpa: Allocator, x: u32, y: u32, z: u32, value: IdMap.Data) Allocator.Error!void {
+    _ = try self.getAndSet(gpa, x, y, z, value);
+}
+
+pub fn setIndex(self: *PalettedContainer, gpa: Allocator, index: usize, value: IdMap.Data) Allocator.Error!void {
+    _ = try self.getAndSetIndex(gpa, index, value);
+}
+
+pub fn get(self: *const PalettedContainer, x: u32, y: u32, z: u32) IdMap.Data {
+    return self.getIndex(self.strategy.getIndex(x, y, z));
+}
+
+pub fn getIndex(self: *const PalettedContainer, index: usize) IdMap.Data {
+    const id = self.data.storage.get(index);
+    return self.data.palette.valueFor(self.data.configuration, id);
+}

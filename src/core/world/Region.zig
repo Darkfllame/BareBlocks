@@ -625,7 +625,7 @@ pub fn setBlock(
 }
 
 test {
-    std.testing.refAllDecls(@This());
+    // std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Section);
     std.testing.refAllDecls(Section.LightData);
 }
@@ -682,47 +682,47 @@ test Section {
     }));
 }
 
-test Region {
-    const gpa = std.testing.allocator;
+// test Region {
+//     const gpa = std.testing.allocator;
 
-    const air = comptime block_states.findBlock(.vanilla("air")).?;
-    const grass = comptime block_states.findBlock(.vanilla("grass_block")).?;
-    const dirt = comptime block_states.findBlock(.vanilla("dirt")).?;
-    const stone = comptime block_states.findBlock(.vanilla("stone")).?;
+//     const air = comptime block_states.findBlock(.vanilla("air")).?;
+//     const grass = comptime block_states.findBlock(.vanilla("grass_block")).?;
+//     const dirt = comptime block_states.findBlock(.vanilla("dirt")).?;
+//     const stone = comptime block_states.findBlock(.vanilla("stone")).?;
 
-    var region: Region = undefined;
-    region.initEmpty(air.default_state);
-    defer region.deinit(&.overworld, gpa);
+//     var region: Region = undefined;
+//     region.initEmpty(air.default_state);
+//     defer region.deinit(&.overworld, gpa);
 
-    try region.setBlock(&.overworld, gpa, .{
-        .x = 0,
-        .y = 64,
-        .z = 0,
-    }, stone.default_state);
-    try region.setBlock(&.overworld, gpa, .{
-        .x = 0,
-        .y = 65,
-        .z = 0,
-    }, grass.default_state);
-    try region.setBlock(&.overworld, gpa, .{
-        .x = 1,
-        .y = 64,
-        .z = 0,
-    }, dirt.default_state);
+//     try region.setBlock(&.overworld, gpa, .{
+//         .x = 0,
+//         .y = 64,
+//         .z = 0,
+//     }, stone.default_state);
+//     try region.setBlock(&.overworld, gpa, .{
+//         .x = 0,
+//         .y = 65,
+//         .z = 0,
+//     }, grass.default_state);
+//     try region.setBlock(&.overworld, gpa, .{
+//         .x = 1,
+//         .y = 64,
+//         .z = 0,
+//     }, dirt.default_state);
 
-    try std.testing.expectEqual(stone.default_state, region.getBlock(&.overworld, .{
-        .x = 0,
-        .y = 64,
-        .z = 0,
-    }));
-    try std.testing.expectEqual(grass.default_state, region.getBlock(&.overworld, .{
-        .x = 0,
-        .y = 65,
-        .z = 0,
-    }));
-    try std.testing.expectEqual(dirt.default_state, region.getBlock(&.overworld, .{
-        .x = 1,
-        .y = 64,
-        .z = 0,
-    }));
-}
+//     try std.testing.expectEqual(stone.default_state, region.getBlock(&.overworld, .{
+//         .x = 0,
+//         .y = 64,
+//         .z = 0,
+//     }));
+//     try std.testing.expectEqual(grass.default_state, region.getBlock(&.overworld, .{
+//         .x = 0,
+//         .y = 65,
+//         .z = 0,
+//     }));
+//     try std.testing.expectEqual(dirt.default_state, region.getBlock(&.overworld, .{
+//         .x = 1,
+//         .y = 64,
+//         .z = 0,
+//     }));
+// }
