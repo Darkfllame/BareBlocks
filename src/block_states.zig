@@ -2,9 +2,29 @@
 const std = @import("std");
 const bsd = @import("block_states_data");
 const utils = @import("utils");
+const core = @import("core");
 const data = bsd.Data(Property, Block);
 
 const assert = std.debug.assert;
+
+comptime {
+    assert(state_bits.len == state_blocks.len);
+    assert(state_bits.len < std.math.maxInt(u32));
+}
+
+fn getIdImpl(_: *anyopaque, idm_data: core.IdMap.Data) core.IdMap.ID {
+    assert(idm_data.int < state_bits.len);
+    return @fromBackingInt(idm_data.int);
+}
+
+fn byIdImpl(_: *anyopaque, id: core.IdMap.ID) ?core.IdMap.Data {
+    assert(@backingInt(id) < state_bits.len);
+    return .{ .int = @backingInt(id) };
+}
+
+fn sizeImpl(_: *anyopaque) usize {
+    return state_bits.len;
+}
 
 /// Global block state id, same as the protocol's.
 pub const StateId = u32;
@@ -19,6 +39,16 @@ pub const state_bits: []const u16 = &bsd.state_bits;
 /// Index into `blocks` of each state.
 pub const state_blocks: []const u16 = &bsd.state_blocks;
 
+/// Global "registry-like" map of `StateId` to unique id. (basically 1 to 1 mapping).
+pub const idmap = core.IdMap{
+    .userdata = undefined,
+    .vtable = &.{
+        .getId = getIdImpl,
+        .byId = byIdImpl,
+        .size = sizeImpl,
+    },
+};
+
 pub const Property = struct {
     name: []const u8,
     kind: Kind,
@@ -27,6 +57,7 @@ pub const Property = struct {
 
     pub const Kind = enum { boolean, integer, enumeration };
 };
+
 pub const Block = struct {
     name: []const u8,
     first_state: StateId,

@@ -292,6 +292,7 @@ pub fn build(b: *Build) !void {
         },
         .local_imports = &.{
             "utils",
+            "core",
         },
     });
     _ = block_states_mod;

@@ -7,6 +7,95 @@ const IdMap = core.IdMap;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+// Mojang be doing THE MOST bro omg
+const CrudeIncrementalIntIdentityHashBiMap = struct {
+    const idmap_vtable = IdMap.VTable{
+        .getId = getIdImpl,
+        .byId = byIdImpl,
+        .size = sizeImpl,
+    };
+
+    fn getIdImpl(ud: *anyopaque, data: IdMap.Data) IdMap.ID {
+        const self: *CrudeIncrementalIntIdentityHashBiMap = @ptrCast(@alignCast(ud));
+        if (self.map.get(data)) |idx| {
+            assert(idx < @backingInt(IdMap.ID.invalid));
+            return @fromBackingInt(idx);
+        }
+        return null;
+    }
+
+    fn byIdImpl(ud: *anyopaque, id: IdMap.ID) ?IdMap.Data {
+        const self: *CrudeIncrementalIntIdentityHashBiMap = @ptrCast(@alignCast(ud));
+        const idx: usize = @backingInt(id);
+        if (idx >= self.by_id.len) return null;
+        return self.by_id[idx];
+    }
+
+    fn sizeImpl(ud: *anyopaque) usize {
+        const self: *CrudeIncrementalIntIdentityHashBiMap = @ptrCast(@alignCast(ud));
+        return self.map.count();
+    }
+
+    fn nextId(self: *CrudeIncrementalIntIdentityHashBiMap) u32 {
+        const old = self.next_id;
+        self.next_id += 1;
+        return old;
+    }
+
+    map: std.AutoHashMapUnmanaged(IdMap.Data, u32),
+    by_id: []const IdMap.Data,
+    next_id: u32,
+
+    fn init(allocator: Allocator, capacity: usize) Allocator.Error!CrudeIncrementalIntIdentityHashBiMap {
+        var self = CrudeIncrementalIntIdentityHashBiMap{
+            .map = .empty,
+            .by_id = &.{},
+            .next_id = 0,
+            .size = 0,
+        };
+
+        try self.map.ensureTotalCapacity(allocator, capacity);
+        errdefer self.map.deinit(allocator);
+        self.by_id = try allocator.alloc(IdMap.Data, self.map.capacity()); // should account for max_load_percentage
+        errdefer allocator.free(self.by_id);
+
+        return self;
+    }
+
+    fn deinit(self: *CrudeIncrementalIntIdentityHashBiMap, allocator: Allocator) void {
+        self.map.deinit(allocator);
+        allocator.free(self.by_id);
+    }
+
+    fn add(self: *CrudeIncrementalIntIdentityHashBiMap, allocator: Allocator, data: IdMap.Data) Allocator.Error!u32 {
+        try self.map.ensureUnusedCapacity(allocator, 1);
+        if (self.next_id >= self.by_id.len) {
+            self.by_id = try allocator.realloc(self.by_id, self.map.capacity());
+        }
+
+        const gop = try self.map.getOrPut(allocator, data);
+        errdefer comptime unreachable;
+        if (gop.found_existing) return gop.value_ptr.*;
+
+        const id = self.nextId();
+        gop.value_ptr.* = id;
+        self.by_id[id] = data;
+
+        return id;
+    }
+
+    fn rehash(self: *CrudeIncrementalIntIdentityHashBiMap) void {
+        self.map.rehash(std.hash_map.AutoContext(IdMap.Data){});
+    }
+
+    fn idMap(self: *CrudeIncrementalIntIdentityHashBiMap) IdMap {
+        return .{
+            .userdata = self,
+            .vtable = &idmap_vtable,
+        };
+    }
+};
+
 fn createOrReuseData(self: *PalettedContainer, gpa: Allocator, old: ?Data, target_bits: u8) Allocator.Error!Data {
     const config = self.strategy.getConfigurationForBitCount(target_bits);
     if (old) |old_data| if (config.eql(old_data.configuration)) return old_data;
@@ -116,26 +205,19 @@ pub const Configuration = struct {
 
                 const hm = &pal.hashmap;
 
-                hm.by_id = try allocator.alloc(IdMap.Data, entries.len);
-                errdefer allocator.free(hm.by_id);
-                @memset(hm.by_id, IdMap.Data.zero);
-
-                try hm.map.ensureTotalCapacity(allocator, entries.len);
-                errdefer hm.map.deinit(allocator);
+                hm.* = .{
+                    .values = try .init(allocator, 1 << self.bits_in_memory),
+                    .bits = self.bits_in_memory,
+                };
+                errdefer hm.values.deinit(allocator);
 
                 for (entries) |value| {
-                    const id = hm.next_id;
-                    hm.next_id += 1;
-
-                    hm.map.putAssumeCapacity(value, id);
-                    hm.by_id[id] = value;
+                    hm.values.add(allocator, value) catch unreachable;
                 }
 
-                hm.map.rehash(std.hash_map.AutoContext(IdMap.Data));
+                hm.values.rehash();
             },
-            .global => {
-                return .{ .global = strategy.global_map };
-            },
+            .global => return .{ .global = strategy.global_map },
         }
     }
 
@@ -442,10 +524,7 @@ pub const Palette = union {
         size: usize,
     },
     hashmap: struct {
-        map: std.AutoHashMapUnmanaged(IdMap.Data, u32),
-        by_id: []const IdMap.Data,
-        next_id: u32,
-        size: usize,
+        values: CrudeIncrementalIntIdentityHashBiMap,
         bits: u8,
     },
     global: IdMap,
@@ -491,21 +570,34 @@ pub const Palette = union {
                     return .{ .resize = self.linear.bits + 1 };
                 }
             },
-            else => @panic("TODO"),
+            .hashmap => {
+                switch (self.hashmap.values.idMap().getId(value)) {
+                    _ => |id| return .{ .id = @backingInt(id) },
+                    .invalid => {},
+                }
+                return self.hashmap.values.add(.failing, value) catch .{
+                    .resize = self.hashmap.bits + 1,
+                };
+            },
+            .global => .{ .id = switch (self.global.getId(value)) {
+                _ => |id| @backingInt(id),
+                .invalid => std.debug.panic("Missing Palette entry id for data: {x:0>16}.", .{value.long}),
+            } },
         }
     }
 
     pub fn valueFor(self: *Palette, config: Configuration, id: u32) IdMap.Data {
         switch (config.create_mode) {
-            .single_value => {
-                if (self.single_value) |sv| if (id == 0) return sv;
+            .single_value => if (self.single_value) |sv| {
+                if (id == 0) return sv;
             },
-            .linear => {
-                if (id < self.linear.size) {
-                    return self.linear.values[id];
-                }
+            .linear => if (id < self.linear.size) {
+                return self.linear.values[id];
             },
-            else => @panic("TODO"),
+            .hashmap => if (self.hashmap.values.idMap().byId(@fromBackingInt(id))) |data| {
+                return data;
+            },
+            .global => if (self.global.byId(@fromBackingInt(id))) |data| return data,
         }
         std.debug.panic("Missing Palette entry for id {d}.", .{id});
     }
@@ -517,7 +609,8 @@ pub const Palette = union {
                 return 1;
             },
             .linear => return self.linear.size,
-            else => @panic("TODO"),
+            .hasmap => return self.hashmap.values.map.count(),
+            .global => return self.global.size(),
         }
     }
 };
